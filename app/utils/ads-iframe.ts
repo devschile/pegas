@@ -60,6 +60,27 @@ export const CSP_DEL_AD = [
  * valor útil que poner. La validación seria corre del lado del host, que
  * compara `event.source` contra el `contentWindow` de su propio iframe — eso
  * sí identifica al emisor, a diferencia del origen.
+ *
+ * Los comentarios de lo que sigue viven acá y no dentro del template string:
+ * lo de adentro viaja tal cual al navegador, una vez en el bundle y otra dentro
+ * del `srcdoc` de cada ad, porque ningún minificador toca el contenido de un
+ * string. Hay un test que exige que el script emitido no lleve comentarios.
+ *
+ * - Alto: un iframe no se autoajusta, así que si no lo reportamos queda con el
+ *   alto reservado y el ad sale cortado o con un hueco debajo.
+ * - Clicks: se cuentan en el servidor y no en el analytics del navegador,
+ *   porque los bloqueadores tumban el analytics y el número tiene que aguantar
+ *   una discusión con un anunciante. Se intercepta en fase de captura para
+ *   ganarle a cualquier handler del propio ad.
+ * - Tema: el host avisa por mensaje cuando cambia, y no rearmando el `srcdoc`,
+ *   porque rearmarlo recarga el iframe: reinicia la animación y cuenta una
+ *   impresión de más.
+ * - Acuse: cualquier mensaje del host sirve de acuse, y recién ahí sabemos que
+ *   del otro lado hay alguien escuchando. El primer reporte de alto se pierde
+ *   cuando el ad está en el primer render de la página (el iframe carga y
+ *   postea antes de que el host registre su listener), y como el alto no vuelve
+ *   a cambiar, el ResizeObserver no dispara nunca más y el ad queda recortado.
+ *   Por eso se vuelve a reportar sin condiciones.
  */
 export function scriptDelSobre(adId: number): string {
   return `(function(){
@@ -70,8 +91,6 @@ export function scriptDelSobre(adId: number): string {
     parent.postMessage(msg, '*');
   }
 
-  // Un iframe no se autoajusta de alto: si no lo reportamos, queda con el alto
-  // que le reservamos y el ad sale cortado o con un hueco debajo.
   var ultimo = 0;
   function reportarAlto() {
     var alto = Math.ceil(document.documentElement.getBoundingClientRect().height);
@@ -81,10 +100,6 @@ export function scriptDelSobre(adId: number): string {
   window.addEventListener('load', reportarAlto);
   reportarAlto();
 
-  // Los clicks se cuentan en el servidor, no en el analytics del navegador:
-  // los bloqueadores de publicidad tumban el analytics, y si se le va a cobrar
-  // a un anunciante el numero tiene que aguantar una discusion. Se intercepta
-  // en fase de captura para ganarle a cualquier handler del propio ad.
   document.addEventListener('click', function (e) {
     var el = e.target;
     while (el && el !== document && !(el.tagName === 'A' && el.getAttribute('href'))) el = el.parentNode;
@@ -93,18 +108,9 @@ export function scriptDelSobre(adId: number): string {
     avisar('click', { href: el.href });
   }, true);
 
-  // El host avisa cuando cambia el tema. Se hace por mensaje y no rearmando el
-  // srcdoc porque rearmarlo recarga el iframe: reinicia la animacion y cuenta
-  // una impresion de mas.
   window.addEventListener('message', function (e) {
     if (!e.data || e.data.fuente !== 'pegas-host') return;
     if (e.data.tema) document.documentElement.setAttribute('data-theme', e.data.tema);
-    // Cualquier mensaje del host sirve de acuse: recien ahi sabemos que del
-    // otro lado hay alguien escuchando. El primer reporte de alto se pierde
-    // cuando el ad esta en el primer render de la pagina —el iframe carga y
-    // postea antes de que el host registre su listener— y como el alto no
-    // vuelve a cambiar, el ResizeObserver no dispara nunca mas y el ad queda
-    // recortado. Se vuelve a reportar sin condiciones.
     ultimo = 0;
     reportarAlto();
   });
@@ -119,16 +125,72 @@ export function esDocumentoCompleto(html: string): boolean {
 }
 
 /**
+ * Quita los comentarios HTML (`<!-- ... -->`) del documento del anunciante.
+ *
+ * Esas notas son del autor de la pieza (decisiones de diseño, de precio, de
+ * posicionamiento) y no le sirven al navegador, pero el `srcdoc` las publica
+ * en el código fuente de la página.
+ *
+ * Se salta el interior de `<script>`, `<style>`, `<textarea>` y `<title>`: ahí
+ * un `<!--` puede ser parte del código o del texto, y quitarlo lo rompería. Los
+ * comentarios de JS y CSS (`//`, `/* *\/`) NO se tocan a propósito: separarlos
+ * de una URL (`https://`), de una fuente en base64 o de un regex exige un
+ * parser, y un regex acá corrompería piezas que hoy funcionan. Si hace falta
+ * limpiarlos, se minifica con una herramienta real al guardar el ad.
+ *
+ * Es una sola pasada, sin repetir hasta que no queden: lo que el anunciante
+ * escribió es de todos modos código no confiable, y quien lo aísla es el
+ * iframe (sandbox + CSP), no esta función.
+ *
+ * Recorre el texto una sola vez, saltando directo al cierre de cada bloque.
+ * Un regex con `[\s\S]*?` por cada apertura se vuelve cuadrático cuando hay
+ * muchas aperturas sin cierre (con 100 KB, el tope de un ad, tardaba ~0,5 s en
+ * cada render). Si un `<script>` o un comentario no se cierra, el resto queda
+ * tal cual: así lo lee también el navegador, como contenido del elemento o
+ * del comentario.
+ */
+export function quitarComentariosHtml(html: string): string {
+  const fuente = html ?? '';
+  const apertura = /<!--|<(script|style|textarea|title)\b/gi;
+  let salida = '';
+  let desde = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = apertura.exec(fuente)) !== null) {
+    if (m[1]) {
+      const cierre = new RegExp(`</${m[1]}\\s*>`, 'gi');
+      cierre.lastIndex = apertura.lastIndex;
+      const c = cierre.exec(fuente);
+      if (!c) break;
+      apertura.lastIndex = c.index + c[0].length;
+      continue;
+    }
+
+    const fin = fuente.indexOf('-->', apertura.lastIndex);
+    if (fin === -1) break;
+    salida += fuente.slice(desde, m.index);
+    desde = fin + 3;
+    apertura.lastIndex = desde;
+  }
+
+  return salida + fuente.slice(desde);
+}
+
+/**
  * Devuelve el HTML listo para el atributo `srcdoc`.
  *
  * Si el anunciante mandó un documento completo se le **inyecta** dentro en vez
  * de envolverlo: anidar un `<html>` dentro de otro es inválido y el navegador
  * lo desarma de formas impredecibles. Si mandó un fragmento, se envuelve.
+ *
+ * Los comentarios HTML del anunciante se quitan antes de decidir cuál de los
+ * dos casos es: uno que mencione `<html>` no puede hacer pasar un fragmento
+ * por documento completo.
  */
 export function construirSrcdoc(html: string, adId: number, tema: Tema = 'light'): string {
   const cabeza = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${CSP_DEL_AD}"><style>html,body{margin:0;padding:0}</style>`;
   const script = `<script>${scriptDelSobre(adId)}<\/script>`;
-  const contenido = html ?? '';
+  const contenido = quitarComentariosHtml(html);
 
   if (!esDocumentoCompleto(contenido)) {
     return `<!doctype html><html data-theme="${tema}"><head>${cabeza}</head><body>${contenido}${script}</body></html>`;

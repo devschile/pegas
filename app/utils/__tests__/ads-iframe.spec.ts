@@ -5,6 +5,7 @@ import {
   CSP_DEL_AD,
   esDocumentoCompleto,
   parsearMensajeDelAd,
+  quitarComentariosHtml,
   scriptDelSobre,
 } from '../ads-iframe';
 
@@ -146,8 +147,118 @@ describe('construirSrcdoc — casos límite del HTML pegado', () => {
   });
 });
 
+describe('quitarComentariosHtml', () => {
+  it('quita un comentario, también si ocupa varias líneas', () => {
+    expect(quitarComentariosHtml('<div>a</div><!-- nota interna -->'))
+      .toBe('<div>a</div>');
+    expect(quitarComentariosHtml('<p>x</p><!--\n  varias\n  líneas\n--><p>y</p>'))
+      .toBe('<p>x</p><p>y</p>');
+  });
+
+  it('quita todos los comentarios, no solo el primero', () => {
+    expect(quitarComentariosHtml('<!-- a -->x<!-- b -->y<!-- c -->')).toBe('xy');
+  });
+
+  it('no toca lo que no es comentario', () => {
+    const html = '<!doctype html><div class="b">Oferta <a href="https://ejemplo.invalid/x">Ver</a></div>';
+    expect(quitarComentariosHtml(html)).toBe(html);
+  });
+
+  it('deja intacto el interior de <script> y <style>', () => {
+    const html = "<script>var s = '<!-- no es un comentario -->';<\/script><style>/* css */ a{color:red}</style>";
+    expect(quitarComentariosHtml(html)).toBe(html);
+  });
+
+  it('deja intacto el interior de <textarea> y <title>', () => {
+    const html = '<title>a <!-- b --> c</title><textarea><!-- d --></textarea>';
+    expect(quitarComentariosHtml(html)).toBe(html);
+  });
+
+  it('quita el comentario aunque mencione un <script> adentro', () => {
+    expect(quitarComentariosHtml('<!-- <script> -->x')).toBe('x');
+  });
+
+  it('conserva los comentarios de JS y CSS, que necesitarían un parser', () => {
+    const html = '<style>/* css */</style><script>// js\nvar u = "https://ejemplo.invalid";<\/script>';
+    expect(quitarComentariosHtml(html)).toBe(html);
+  });
+
+  it('no explota con vacío ni con nulos', () => {
+    expect(quitarComentariosHtml('')).toBe('');
+    expect(quitarComentariosHtml(undefined as unknown as string)).toBe('');
+    expect(quitarComentariosHtml(null as unknown as string)).toBe('');
+  });
+
+  it('deja tal cual un comentario sin cerrar', () => {
+    expect(quitarComentariosHtml('<div>a</div><!-- sin cerrar')).toBe('<div>a</div><!-- sin cerrar');
+  });
+
+  it('un <script> sin cierre deja el resto intacto: es contenido del elemento', () => {
+    const html = '<!-- a --><script>var x = 1; <!-- no se toca -->';
+    expect(quitarComentariosHtml(html)).toBe('<script>var x = 1; <!-- no se toca -->');
+  });
+
+  it('quita los comentarios que vienen después de un bloque <script> cerrado', () => {
+    expect(quitarComentariosHtml('<script>a<\/script><!-- n --><p>x</p>')).toBe('<script>a<\/script><p>x</p>');
+  });
+
+  it('el cierre no distingue mayúsculas, como el navegador', () => {
+    const html = '<STYLE>a{}</STYLE><!-- n -->';
+    expect(quitarComentariosHtml(html)).toBe('<STYLE>a{}</STYLE>');
+  });
+
+  it('no confunde una etiqueta que solo empieza igual con un bloque', () => {
+    expect(quitarComentariosHtml('<styled-box>a</styled-box><!-- n -->')).toBe('<styled-box>a</styled-box>');
+  });
+
+  it('aguanta el tope de tamaño de un ad con aperturas sin cierre', () => {
+    const patologico = '<script '.repeat(12_000);
+    expect(quitarComentariosHtml(patologico)).toBe(patologico);
+    const comentarios = '<!-- '.repeat(20_000);
+    expect(quitarComentariosHtml(comentarios)).toBe(comentarios);
+  });
+});
+
+describe('construirSrcdoc — comentarios del anunciante', () => {
+  const conNota = `<!DOCTYPE html>
+<html lang="es">
+<!-- Ad de casa: nota interna sobre el precio y el posicionamiento -->
+<head><style>.b{color:red}</style></head>
+<body><div class="b">Oferta</div><!-- otra nota --></body>
+</html>`;
+
+  it('no publica los comentarios HTML del anunciante', () => {
+    const salida = construirSrcdoc(conNota, 9);
+    expect(salida).not.toContain('<!--');
+    expect(salida).not.toContain('nota interna');
+    expect(salida).toContain('Oferta');
+  });
+
+  it('también los quita de un fragmento', () => {
+    const salida = construirSrcdoc('<div>hola</div><!-- nota -->', 9);
+    expect(salida).not.toContain('<!--');
+    expect(salida).toContain('<div>hola</div>');
+  });
+
+  it('un comentario que nombra <html> no hace pasar un fragmento por documento completo', () => {
+    const salida = construirSrcdoc('<!-- viene de un <html> viejo --><div>hola</div>', 9);
+    expect(salida.startsWith('<!doctype html>')).toBe(true);
+    expect(salida.match(/<html\b/gi)).toHaveLength(1);
+  });
+});
+
 describe('scriptDelSobre', () => {
   const s = scriptDelSobre(42);
+
+  /**
+   * El script viaja tal cual al navegador, una vez en el bundle y otra dentro
+   * del srcdoc de cada ad: ningún minificador toca el contenido de un string.
+   * Los comentarios van en el JSDoc de la función, no adentro.
+   */
+  it('no lleva comentarios: viajarían al navegador en el código fuente', () => {
+    expect(s).not.toMatch(/\/\//);
+    expect(s).not.toMatch(/\/\*/);
+  });
 
   it('reporta alto y clicks, y escucha el tema', () => {
     expect(s).toContain('ResizeObserver');
